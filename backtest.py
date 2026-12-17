@@ -62,10 +62,30 @@ SLIP = 0.0002      # 2 bps residual spot/perp basis slippage per leg
 ALLOC_FRACTION = 0.10   # deploy up to 10% of capital per open position
 MAX_CONCURRENT = 10     # cap simultaneous open arb positions
 
-# Funding thresholds (annualized %). Funding paid every 8h -> 3x/day -> 1095x/yr.
-# annualized_rate = funding_rate_per_interval * 1095
-ENTRY_APR = 20.0   # enter when annualized funding >= 20% (widened from 15%)
-EXIT_APR = 2.0     # exit when annualized funding < 2% (widened from 5%, was too close to entry)
+# Entry/exit now PERCENTILE-based rather than fixed APR thresholds.
+# Why: fixed 20%/2% APR thresholds meant the strategy only fired during
+# the Dec'24-Feb'25 bull-market funding spike (BTC funding hit multi-month
+# highs / 100%+ annualized during that window per contemporaneous reporting)
+# and sat mostly idle/losing the other ~21 months, since normal-regime
+# funding rarely reaches 20% APR at all. A fixed threshold calibrated to
+# one regime doesn't generalize to others.
+#
+# Percentile rule: enter a symbol when its OWN current funding rate is in
+# the top ROLLING_PERCENTILE_WINDOW-interval lookback's ENTRY_PERCENTILE,
+# exit when it drops out of EXIT_PERCENTILE. This adapts per-symbol and
+# per-regime instead of assuming "20% APR" means the same thing in every
+# market condition.
+ROLLING_PERCENTILE_WINDOW = 180   # ~60 days of 8h intervals, trailing lookback
+ENTRY_PERCENTILE = 90.0           # enter when current rate >= 90th pct of trailing window
+EXIT_PERCENTILE = 50.0            # exit when current rate drops below 50th pct of trailing window
+MIN_PERCENTILE_HISTORY = 60       # need this many intervals of history before percentile is meaningful
+
+# Fixed APR thresholds kept only as an absolute floor -- even if a rate is
+# "high for this symbol" (percentile-wise), don't bother entering if it's
+# not at least marginally attractive in absolute terms, and never enter on
+# a negative rate just because it's "high percentile" during a generally
+# negative-funding regime.
+MIN_ABSOLUTE_ENTRY_APR = 5.0
 
 MIN_INTERVALS = 6   # need at least this many funding intervals of data to bother
 
@@ -229,17 +249,35 @@ def fetch_symbol_marks(symbol):
 
 # ───────────────────────── Backtest core ─────────────────────────
 
+def _percentile_rank(window_values, current_value):
+    """What percentile does current_value fall at, relative to window_values
+    (a trailing history, current value typically included as the last entry)?
+    0-100 scale. Pure stdlib, no numpy."""
+    if not window_values:
+        return 50.0
+    n = len(window_values)
+    le_count = sum(1 for v in window_values if v <= current_value)
+    return 100.0 * le_count / n
+
+
 def backtest_symbol(symbol, funding_rows, mark_rows):
     """
     funding_rows: list of (ts_ms, rate) sorted ascending, one per 8h interval
     mark_rows: list of (ts_ms, close) for approximate entry/exit pricing
 
     Strategy: iterate funding intervals in order. Track whether we're
-    "in position" for this symbol. Enter at the mark price nearest the
-    funding event when annualized rate crosses ENTRY_APR. Each interval
-    held while in-position banks the funding payment (if positive) as PnL
-    directly (we are short perp, so we RECEIVE positive funding).
-    Exit when annualized rate drops below EXIT_APR or goes negative.
+    "in position" for this symbol. Entry/exit are PERCENTILE-based against
+    this symbol's own trailing ROLLING_PERCENTILE_WINDOW history -- adapts
+    to whatever regime is currently in effect instead of assuming a fixed
+    APR number means the same thing in a bull-funding spike vs a quiet
+    market (see config comments). An absolute floor (MIN_ABSOLUTE_ENTRY_APR)
+    still guards against entering on a "high percentile" reading that's
+    only high relative to an abnormally low/negative regime.
+
+    Each interval held while in-position banks the funding payment (if
+    positive) as PnL directly (we are short perp, so we RECEIVE positive
+    funding). Anti-churn controls (MIN_HOLD_INTERVALS, EXIT_CONFIRM_INTERVALS)
+    unchanged from the fixed-threshold version.
     """
     trades = []
     if len(funding_rows) < MIN_INTERVALS or not mark_rows:
@@ -273,11 +311,27 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
     last_exit_reason = None
     notional = CAPITAL * ALLOC_FRACTION * LEVERAGE
 
-    for (ts, rate) in funding_rows:
+    rates_only = [r for (_, r) in funding_rows]
+
+    for idx, (ts, rate) in enumerate(funding_rows):
         apr = rate * FUNDING_INTERVALS_PER_YEAR * 100.0  # as %
 
+        # trailing window strictly BEFORE this interval (no lookahead) --
+        # use up to ROLLING_PERCENTILE_WINDOW prior intervals, current rate
+        # ranked against that history
+        window_start = max(0, idx - ROLLING_PERCENTILE_WINDOW)
+        trailing = rates_only[window_start:idx]
+        have_enough_history = len(trailing) >= MIN_PERCENTILE_HISTORY
+        pct_rank = _percentile_rank(trailing, rate) if have_enough_history else None
+
         if not in_position:
-            if apr >= ENTRY_APR:
+            entry_signal = (
+                have_enough_history
+                and pct_rank is not None
+                and pct_rank >= ENTRY_PERCENTILE
+                and apr >= MIN_ABSOLUTE_ENTRY_APR
+            )
+            if entry_signal:
                 in_position = True
                 entry_ts = ts
                 entry_px = price_at(ts)
@@ -294,10 +348,13 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
             accumulated_funding_pnl += funding_pnl
             intervals_held += 1
 
-            exit_condition = apr < EXIT_APR or rate < 0
+            exit_condition = (
+                rate < 0
+                or (have_enough_history and pct_rank is not None and pct_rank < EXIT_PERCENTILE)
+            )
             if exit_condition:
                 exit_streak += 1
-                last_exit_reason = 'apr_below_exit' if apr < EXIT_APR else 'funding_flipped_negative'
+                last_exit_reason = 'funding_flipped_negative' if rate < 0 else 'pct_below_exit'
             else:
                 exit_streak = 0
                 last_exit_reason = None
@@ -345,12 +402,27 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
 
 # ───────────────────────── Stats ─────────────────────────
 
+def _pf_wr(trade_subset):
+    """profit_factor and win_rate for an arbitrary subset of trades."""
+    if not trade_subset:
+        return 0.0, 0.0
+    wins = [t for t in trade_subset if t['pnl'] > 0]
+    losses = [t for t in trade_subset if t['pnl'] <= 0]
+    win_rate = 100.0 * len(wins) / len(trade_subset)
+    gross_win = sum(t['pnl'] for t in wins)
+    gross_loss = abs(sum(t['pnl'] for t in losses))
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (float('inf') if gross_win > 0 else 0.0)
+    return pf, win_rate
+
+
 def stats(trades):
     if not trades:
         return {
             'total': 0, 'win_rate': 0.0, 'profit_factor': 0.0, 'net_pnl': 0.0,
             'max_drawdown': 0.0, 'avg_win': 0.0, 'avg_loss': 0.0, 'expectancy': 0.0,
             'longs': 0, 'shorts': 0, 'monthly': {}, 'per_coin': {},
+            'quarterly': {}, 'best_quarter_excluded_pf': 0.0,
+            'best_quarter_excluded_net_pnl': 0.0, 'best_quarter': None,
         }
 
     total = len(trades)
@@ -385,6 +457,41 @@ def stats(trades):
         if t['pnl'] > 0:
             d['w'] += 1
 
+    # REGIME-SPLIT REPORTING: a strategy that made all its money in one hot
+    # quarter and was flat/negative every other quarter is NOT the same thing
+    # as a strategy with steady edge, even if aggregate PF looks great. This
+    # directly targets the failure mode seen in the fixed-APR version: ~100%
+    # of net PnL came from Dec'24-Feb'25 (a historically extreme bull-market
+    # funding spike), with the remaining ~21 months at PF 0.96 (a loser).
+    def quarter_key(ts_ms):
+        dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+        q = (dt.month - 1) // 3 + 1
+        return f"{dt.year}-Q{q}"
+
+    quarterly = {}
+    for t in ordered:
+        qk = quarter_key(t['exit_ts'])
+        d = quarterly.setdefault(qk, {'pnl': 0.0, 'n': 0, 'w': 0, 'pf': 0.0, 'wr': 0.0})
+        d['pnl'] += t['pnl']
+        d['n'] += 1
+        if t['pnl'] > 0:
+            d['w'] += 1
+    for qk, d in quarterly.items():
+        q_trades = [t for t in ordered if quarter_key(t['exit_ts']) == qk]
+        d['pf'], d['wr'] = _pf_wr(q_trades)
+
+    # identify the single best quarter by net pnl, then recompute PF/WR with
+    # every trade from that quarter removed -- this is the honest "take away
+    # your best quarter, what's left?" check
+    best_quarter_excluded_pf = profit_factor
+    best_quarter_excluded_net_pnl = net_pnl
+    best_quarter = None
+    if quarterly:
+        best_quarter = max(quarterly.items(), key=lambda kv: kv[1]['pnl'])[0]
+        remainder = [t for t in ordered if quarter_key(t['exit_ts']) != best_quarter]
+        best_quarter_excluded_pf, _ = _pf_wr(remainder)
+        best_quarter_excluded_net_pnl = sum(t['pnl'] for t in remainder)
+
     per_coin = {}
     for t in trades:
         d = per_coin.setdefault(t['symbol'], {'pnl': 0.0, 'n': 0, 'w': 0, 'wr': 0.0})
@@ -408,6 +515,10 @@ def stats(trades):
         'shorts': total,  # structurally always short-perp/long-spot
         'monthly': monthly,
         'per_coin': per_coin,
+        'quarterly': quarterly,
+        'best_quarter': best_quarter,
+        'best_quarter_excluded_pf': best_quarter_excluded_pf,
+        'best_quarter_excluded_net_pnl': best_quarter_excluded_net_pnl,
     }
 
 
@@ -481,7 +592,11 @@ def merge_shards():
         'symbols_attempted': len(all_symbols),
         'symbols_with_data': len(all_with_data),
         'config': {
-            'ENTRY_APR': ENTRY_APR, 'EXIT_APR': EXIT_APR,
+            'ENTRY_PERCENTILE': ENTRY_PERCENTILE, 'EXIT_PERCENTILE': EXIT_PERCENTILE,
+            'ROLLING_PERCENTILE_WINDOW': ROLLING_PERCENTILE_WINDOW,
+            'MIN_ABSOLUTE_ENTRY_APR': MIN_ABSOLUTE_ENTRY_APR,
+            'MIN_HOLD_INTERVALS': MIN_HOLD_INTERVALS,
+            'EXIT_CONFIRM_INTERVALS': EXIT_CONFIRM_INTERVALS,
             'CAPITAL': CAPITAL, 'LEVERAGE': LEVERAGE,
             'ALLOC_FRACTION': ALLOC_FRACTION,
             'FEE': FEE, 'SLIP': SLIP,
@@ -492,7 +607,14 @@ def merge_shards():
     with open("backtest_report.json", "w") as f:
         json.dump(report, f)
 
-    usable = s['profit_factor'] >= 1.5 and s['win_rate'] >= 42.0
+    aggregate_usable = s['profit_factor'] >= 1.5 and s['win_rate'] >= 42.0
+    # REGIME CHECK: aggregate PF/WR passing is necessary but not sufficient.
+    # Require the strategy to still clear PF >= 1.0 (i.e. not a net loser)
+    # with its single best quarter entirely removed -- this is what the
+    # fixed-APR version failed (PF 11.9 aggregate, PF 0.96 ex-best-quarter).
+    regime_robust = s['best_quarter_excluded_pf'] >= 1.0
+    usable = aggregate_usable and regime_robust
+
     lines = []
     lines.append("FUNDING RATE ARBITRAGE BACKTEST SUMMARY")
     lines.append("=" * 50)
@@ -508,8 +630,27 @@ def merge_shards():
     lines.append(f"Avg loss:         ${s['avg_loss']:.2f}")
     lines.append(f"Expectancy/trade: ${s['expectancy']:.2f}")
     lines.append("")
+    lines.append("REGIME ROBUSTNESS CHECK")
+    lines.append("-" * 50)
+    if s['best_quarter']:
+        bq = s['quarterly'][s['best_quarter']]
+        lines.append(f"Best quarter:                {s['best_quarter']}  "
+                      f"(pnl=${bq['pnl']:.2f}, n={bq['n']}, pf={bq['pf']:.2f})")
+        lines.append(f"Net PnL excluding that quarter:   ${s['best_quarter_excluded_net_pnl']:.2f}")
+        lines.append(f"Profit factor excluding it:       {s['best_quarter_excluded_pf']:.3f}")
+        lines.append(f"Regime-robust (ex-best-quarter PF >= 1.0): {'YES' if regime_robust else 'NO -- edge is concentrated in one window, not durable'}")
+    else:
+        lines.append("No quarterly data available.")
+    lines.append("")
     lines.append(f"RECOMMENDATION: {'✅ USABLE' if usable else '❌ NOT USABLE'} "
-                  f"(PF ≥ 1.5 and WR ≥ 42% required)")
+                  f"(aggregate PF >= 1.5 and WR >= 42%, AND ex-best-quarter PF >= 1.0)")
+    lines.append("")
+    lines.append("QUARTERLY BREAKDOWN")
+    lines.append("-" * 50)
+    for qk in sorted(s['quarterly'].keys()):
+        d = s['quarterly'][qk]
+        marker = "  <- best quarter" if qk == s['best_quarter'] else ""
+        lines.append(f"{qk}  pnl=${d['pnl']:.2f}  n={d['n']}  wr={d['wr']:.1f}%  pf={d['pf']:.2f}{marker}")
     lines.append("")
     lines.append("TOP 50 COINS BY NET PNL")
     lines.append("-" * 50)
