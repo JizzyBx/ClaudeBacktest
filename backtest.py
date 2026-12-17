@@ -64,10 +64,19 @@ MAX_CONCURRENT = 10     # cap simultaneous open arb positions
 
 # Funding thresholds (annualized %). Funding paid every 8h -> 3x/day -> 1095x/yr.
 # annualized_rate = funding_rate_per_interval * 1095
-ENTRY_APR = 15.0   # enter when annualized funding >= 15%
-EXIT_APR = 5.0     # exit when annualized funding < 5% (or goes negative)
+ENTRY_APR = 20.0   # enter when annualized funding >= 20% (widened from 15%)
+EXIT_APR = 2.0     # exit when annualized funding < 2% (widened from 5%, was too close to entry)
 
 MIN_INTERVALS = 6   # need at least this many funding intervals of data to bother
+
+# Anti-churn controls: round-trip fee+slip cost (~$2.40 on $1k notional at
+# default FEE/SLIP) was eating positions that exited after 1-2 intervals
+# before funding had time to cover the cost. Backtest showed trades holding
+# <=2 intervals averaged -$2.37 (pure cost), while trades holding >10
+# intervals averaged +$5.32. These two controls stop the single-interval
+# flip-flop without touching the core entry/exit logic.
+MIN_HOLD_INTERVALS = 3     # don't even check exit condition before this many intervals held
+EXIT_CONFIRM_INTERVALS = 2  # exit condition must hold for this many consecutive intervals before closing
 
 FUNDING_INTERVALS_PER_YEAR = 365 * 3  # 8h funding, 3x/day
 
@@ -260,6 +269,8 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
     entry_px = None
     accumulated_funding_pnl = 0.0
     intervals_held = 0
+    exit_streak = 0  # consecutive intervals the exit condition has held
+    last_exit_reason = None
     notional = CAPITAL * ALLOC_FRACTION * LEVERAGE
 
     for (ts, rate) in funding_rows:
@@ -272,6 +283,8 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
                 entry_px = price_at(ts)
                 accumulated_funding_pnl = 0.0
                 intervals_held = 0
+                exit_streak = 0
+                last_exit_reason = None
                 # open cost: fee+slip on both legs (spot buy + perp short)
                 open_cost = notional * (FEE + SLIP) * 2
                 accumulated_funding_pnl -= open_cost
@@ -281,7 +294,18 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
             accumulated_funding_pnl += funding_pnl
             intervals_held += 1
 
-            should_exit = apr < EXIT_APR or rate < 0
+            exit_condition = apr < EXIT_APR or rate < 0
+            if exit_condition:
+                exit_streak += 1
+                last_exit_reason = 'apr_below_exit' if apr < EXIT_APR else 'funding_flipped_negative'
+            else:
+                exit_streak = 0
+                last_exit_reason = None
+
+            should_exit = (
+                intervals_held >= MIN_HOLD_INTERVALS
+                and exit_streak >= EXIT_CONFIRM_INTERVALS
+            )
             if should_exit:
                 exit_px = price_at(ts)
                 close_cost = notional * (FEE + SLIP) * 2
@@ -294,7 +318,7 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
                     'entry_price': entry_px,
                     'exit_price': exit_px,
                     'pnl': accumulated_funding_pnl,
-                    'reason': 'apr_below_exit' if apr < EXIT_APR else 'funding_flipped_negative',
+                    'reason': last_exit_reason,
                     'bars': intervals_held,
                 })
                 in_position = False
