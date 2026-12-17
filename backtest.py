@@ -75,17 +75,47 @@ MAX_CONCURRENT = 10     # cap simultaneous open arb positions
 # exit when it drops out of EXIT_PERCENTILE. This adapts per-symbol and
 # per-regime instead of assuming "20% APR" means the same thing in every
 # market condition.
-ROLLING_PERCENTILE_WINDOW = 180   # ~60 days of 8h intervals, trailing lookback
-ENTRY_PERCENTILE = 90.0           # enter when current rate >= 90th pct of trailing window
-EXIT_PERCENTILE = 50.0            # exit when current rate drops below 50th pct of trailing window
-MIN_PERCENTILE_HISTORY = 60       # need this many intervals of history before percentile is meaningful
+#
+# BUG FOUND + FIXED (prior version): a 90th-percentile gate over a SHORT
+# (180-interval / 60-day) window is not actually selective -- by
+# construction it still fires ~10% of all intervals, forever, in any
+# regime, because the window re-normalizes around whatever just happened.
+# Once any short elevated streak begins, the window itself becomes
+# "elevated," so the next slightly-elevated reading still clears 90th
+# percentile against it. Result in practice: entries every 8-48h, 3,293
+# trades over 2 years, ~2.5% WR, paying the ~$2.40 round-trip cost almost
+# every cycle (see backtest_report analysis). This is a self-reinforcing
+# churn loop, not a working filter.
+#
+# Fix: window widened well beyond any realistic holding period (365 days,
+# not 60) so it reflects genuine long-run "normal" conditions rather than
+# re-normalizing around recent trades, and the entry bar raised to 97th
+# percentile so it's selecting true outliers, not "top decile of a window
+# that updates every cycle." A percentile gate can never be made fully
+# immune to this (it is definitionally "top X% of the window, however wide"),
+# so MIN_ABSOLUTE_ENTRY_APR below is the real backstop: percentile decides
+# WHICH symbol/moment is relatively attractive, the absolute floor decides
+# whether it's worth paying costs for at all.
+ROLLING_PERCENTILE_WINDOW = 1095   # ~365 days of 8h intervals, trailing lookback
+ENTRY_PERCENTILE = 97.0            # enter when current rate >= 97th pct of trailing window
+EXIT_PERCENTILE = 70.0             # exit when current rate drops below 70th pct of trailing window
+MIN_PERCENTILE_HISTORY = 270       # ~90 days -- need real history before percentile means anything
 
-# Fixed APR thresholds kept only as an absolute floor -- even if a rate is
-# "high for this symbol" (percentile-wise), don't bother entering if it's
-# not at least marginally attractive in absolute terms, and never enter on
-# a negative rate just because it's "high percentile" during a generally
-# negative-funding regime.
-MIN_ABSOLUTE_ENTRY_APR = 5.0
+# Fixed APR floor -- the REAL backstop against the percentile-churn problem
+# above, since a percentile gate alone can never stop firing periodically by
+# construction. This must be high enough that clearing it, by itself, means
+# something (not just "slightly above a noisy recent window"). Raised from
+# 5% (too low -- basically never binding, let the percentile-reentry bug run
+# unchecked) to 15%, closer to the original fixed-threshold version's entry
+# bar, which at least proved there IS enough edge above that level to be
+# worth testing (see backtest_report_fa729e.json's aggregate numbers, even
+# though that run's edge turned out to be regime-concentrated).
+MIN_ABSOLUTE_ENTRY_APR = 15.0
+
+# Exit floor: don't hold through funding dropping all the way to near-zero
+# just because it's still "70th percentile of a quiet year." Mirrors the
+# ENTRY floor's role on the exit side.
+MIN_ABSOLUTE_EXIT_APR = 3.0
 
 MIN_INTERVALS = 6   # need at least this many funding intervals of data to bother
 
@@ -95,7 +125,7 @@ MIN_INTERVALS = 6   # need at least this many funding intervals of data to bothe
 # <=2 intervals averaged -$2.37 (pure cost), while trades holding >10
 # intervals averaged +$5.32. These two controls stop the single-interval
 # flip-flop without touching the core entry/exit logic.
-MIN_HOLD_INTERVALS = 3     # don't even check exit condition before this many intervals held
+MIN_HOLD_INTERVALS = 6     # don't even check exit condition before this many intervals held (~48h)
 EXIT_CONFIRM_INTERVALS = 2  # exit condition must hold for this many consecutive intervals before closing
 
 FUNDING_INTERVALS_PER_YEAR = 365 * 3  # 8h funding, 3x/day
@@ -350,11 +380,17 @@ def backtest_symbol(symbol, funding_rows, mark_rows):
 
             exit_condition = (
                 rate < 0
+                or apr < MIN_ABSOLUTE_EXIT_APR
                 or (have_enough_history and pct_rank is not None and pct_rank < EXIT_PERCENTILE)
             )
             if exit_condition:
                 exit_streak += 1
-                last_exit_reason = 'funding_flipped_negative' if rate < 0 else 'pct_below_exit'
+                if rate < 0:
+                    last_exit_reason = 'funding_flipped_negative'
+                elif apr < MIN_ABSOLUTE_EXIT_APR:
+                    last_exit_reason = 'apr_below_absolute_floor'
+                else:
+                    last_exit_reason = 'pct_below_exit'
             else:
                 exit_streak = 0
                 last_exit_reason = None
@@ -595,6 +631,7 @@ def merge_shards():
             'ENTRY_PERCENTILE': ENTRY_PERCENTILE, 'EXIT_PERCENTILE': EXIT_PERCENTILE,
             'ROLLING_PERCENTILE_WINDOW': ROLLING_PERCENTILE_WINDOW,
             'MIN_ABSOLUTE_ENTRY_APR': MIN_ABSOLUTE_ENTRY_APR,
+            'MIN_ABSOLUTE_EXIT_APR': MIN_ABSOLUTE_EXIT_APR,
             'MIN_HOLD_INTERVALS': MIN_HOLD_INTERVALS,
             'EXIT_CONFIRM_INTERVALS': EXIT_CONFIRM_INTERVALS,
             'CAPITAL': CAPITAL, 'LEVERAGE': LEVERAGE,
