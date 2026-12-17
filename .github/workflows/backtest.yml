@@ -1,4 +1,4 @@
-name: G Max Compounding Equity Backtest
+name: Funding Rate Arbitrage Backtest
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Fetch shard ${{ matrix.shard }} data
+      - name: Run shard ${{ matrix.shard }}
         run: python backtest.py ${{ matrix.shard }}
 
       - name: Upload shard result
@@ -32,7 +32,7 @@ jobs:
   merge:
     needs: backtest
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -47,7 +47,7 @@ jobs:
           pattern: shard-*
           merge-multiple: true
 
-      - name: Run global simulation and generate report
+      - name: Merge and generate report
         run: python backtest.py merge
 
       - name: Zip results
