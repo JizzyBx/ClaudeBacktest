@@ -72,7 +72,11 @@ MIN_INTERVALS = 6   # need at least this many funding intervals of data to bothe
 FUNDING_INTERVALS_PER_YEAR = 365 * 3  # 8h funding, 3x/day
 
 BINANCE_KLINES_BASE = "https://data.binance.vision/data/futures/um/monthly/klines"
-BINANCE_FUNDING_API = "https://fapi.binance.com/fapi/v1/fundingRate"
+# Funding rate also lives on the static (non-geo-blocked) archive, unlike
+# fapi.binance.com/fapi/v1/fundingRate which returns HTTP 451 from US-hosted
+# IPs (GitHub Actions runners included). No interval component -- funding
+# isn't a candle. Monthly-only (no daily variant published).
+BINANCE_FUNDING_BASE = "https://data.binance.vision/data/futures/um/monthly/fundingRate"
 
 
 # ───────────────────────── Data fetch ─────────────────────────
@@ -89,49 +93,67 @@ def _year_months(start_ym, end_ym):
     return out
 
 
-def fetch_funding_month_range(symbol, start_ms, end_ms):
-    """Paginate /fapi/v1/fundingRate between start_ms and end_ms. Returns
-    list of (funding_time_ms, funding_rate_float)."""
+def fetch_funding_month(symbol, year, month):
+    """Fetch one month of funding-rate history from the static archive.
+    Returns list of (funding_time_ms, funding_rate_float).
+    CSV header varies across Binance's own archive vintages (seen both
+    'fundingTime,fundingRate' and 'calc_time,...,last_funding_rate'), so
+    columns are located by name, not position."""
+    ym = f"{year:04d}-{month:02d}"
+    url = f"{BINANCE_FUNDING_BASE}/{symbol}/{symbol}-fundingRate-{ym}.zip"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            blob = resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return []
+        return []
+    except Exception:
+        return []
+
     out = []
-    cursor = start_ms
-    while cursor < end_ms:
-        url = (f"{BINANCE_FUNDING_API}?symbol={symbol}"
-               f"&startTime={cursor}&endTime={end_ms}&limit=1000")
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode())
-        except Exception:
-            break
-        if not data:
-            break
-        for row in data:
-            ft = int(row["fundingTime"])
-            fr = float(row["fundingRate"])
-            out.append((ft, fr))
-        last_ts = int(data[-1]["fundingTime"])
-        if last_ts <= cursor:
-            break
-        cursor = last_ts + 1
-        if len(data) < 1000:
-            break
-        time.sleep(0.05)  # be polite, avoid rate-limit bans
+    try:
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            name = zf.namelist()[0]
+            with zf.open(name) as f:
+                text = io.TextIOWrapper(f, encoding="utf-8")
+                reader = csv.reader(text)
+                header = next(reader, None)
+                if not header:
+                    return []
+                header_lc = [h.strip().lower() for h in header]
+                time_idx = None
+                rate_idx = None
+                for i, h in enumerate(header_lc):
+                    if h in ("fundingtime", "calc_time", "funding_time"):
+                        time_idx = i
+                    if h in ("fundingrate", "last_funding_rate", "funding_rate"):
+                        rate_idx = i
+                if time_idx is None or rate_idx is None:
+                    return []
+                for row in reader:
+                    if not row or len(row) <= max(time_idx, rate_idx):
+                        continue
+                    try:
+                        ts = int(float(row[time_idx]))
+                        if ts > 10**14:
+                            ts = ts // 1000
+                        fr = float(row[rate_idx])
+                    except (ValueError, IndexError):
+                        continue
+                    out.append((ts, fr))
+    except Exception:
+        return []
     return out
 
 
 def fetch_symbol_funding(symbol):
-    """Fetch full funding history for the backtest window."""
-    start_dt = datetime(START_YM[0], START_YM[1], 1, tzinfo=timezone.utc)
-    y, m = END_YM
-    m2 = m + 1
-    y2 = y
-    if m2 > 12:
-        m2 = 1
-        y2 += 1
-    end_dt = datetime(y2, m2, 1, tzinfo=timezone.utc)
-    start_ms = int(start_dt.timestamp() * 1000)
-    end_ms = int(end_dt.timestamp() * 1000)
-    rows = fetch_funding_month_range(symbol, start_ms, end_ms)
+    """Fetch full funding history for the backtest window via monthly archives."""
+    months = _year_months(START_YM, END_YM)
+    rows = []
+    for (y, m) in months:
+        rows.extend(fetch_funding_month(symbol, y, m))
     rows.sort(key=lambda r: r[0])
     # dedupe by timestamp
     seen = set()
